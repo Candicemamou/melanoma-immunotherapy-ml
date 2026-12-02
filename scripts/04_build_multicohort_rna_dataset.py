@@ -1,177 +1,136 @@
 import pandas as pd
 import numpy as np
+from pathlib import Path
+import warnings
+import time
 
-print("--- FUSION RNA MULTICOHORTE CORRIGÉE ---")
+warnings.simplefilter(action='ignore', category=FutureWarning)
+warnings.simplefilter(action='ignore', category=RuntimeWarning)
+
+print("--- 04 : MÉGA-FUSION MULTICOHORTE SÉCURISÉE (GSE + CBIOPORTAL) ---")
+temps_global_debut = time.time()
 
 # =========================
-# FICHIERS
+# 1. CHEMINS ABSOLUS
 # =========================
-FICHIER_RNA_91061 = "data_processed/2_BULK_RNA_expression_GSE91061_symboles.csv"
-FICHIER_RNA_78220 = "data_processed/2_BULK_RNA_expression_GSE78220_nettoyee.csv"
-FICHIER_CLINIQUE = "data_processed/1_CLINIQUE_MULTICOHORTE_nettoyee.csv"
-FICHIER_SCORE = "data_raw/2_BULK_RNA_score_immunitaire_cytolytique.txt"
+ROOT = Path(__file__).resolve().parents[1]
+DATA_PROCESSED = ROOT / "data_processed"
 
-FICHIER_SORTIE_COMPLET = "data_processed/3_DATASET_RNA_MULTICOHORTE_FINAL.csv"
-FICHIER_SORTIE_ML = "data_processed/3_DATASET_RNA_MULTICOHORTE_ML_READY.csv"
+FICHIER_RNA_91061 = DATA_PROCESSED / "2_BULK_RNA_expression_GSE91061_symboles.csv"
+FICHIER_RNA_78220 = DATA_PROCESSED / "2_BULK_RNA_expression_GSE78220_nettoyee.csv"
+FICHIER_CLINIQUE = DATA_PROCESSED / "1_CLINIQUE_MULTICOHORTE_nettoyee.csv"
+
+FICHIERS_CBIO = {
+    "CBIO_GIDE": DATA_PROCESSED / "15_CBIO_GIDE_2019_clean.csv",
+    "CBIO_UCLA": DATA_PROCESSED / "15_CBIO_UCLA_2016_clean.csv",
+    "CBIO_DFCI": DATA_PROCESSED / "15_CBIO_DFCI_2019_clean.csv",
+    "CBIO_LIU": DATA_PROCESSED / "15_CBIO_LIU_2019_clean.csv",
+}
+
+FICHIER_SORTIE_ML = DATA_PROCESSED / "3_DATASET_RNA_MULTICOHORTE_ML_READY.csv"
+
+
 # =========================
-# 1. CHARGEMENT DES FICHIERS
+# 2. FONCTION DE NORMALISATION OPTIMISÉE
 # =========================
-print("Lecture RNA GSE91061...")
+def normalize_to_zscore(df, nom_dataset):
+    t0 = time.time()
+    print(f"  [{nom_dataset}] Identification des gènes...")
+    gene_cols = [c for c in df.columns if
+                 c not in ["patient_id", "sample_id", "study", "response", "response_binary", "survival_event"]]
+
+    print(f"  [{nom_dataset}] Nettoyage des infinis sur {len(gene_cols)} gènes...")
+    df[gene_cols] = df[gene_cols].replace([np.inf, -np.inf], np.nan).fillna(0)
+
+    print(f"  [{nom_dataset}] Calcul vectorisé du Z-Score (rapide)...")
+    # Optimisation mathématique pure (100x plus rapide que .apply)
+    means = df[gene_cols].mean(axis=0)
+    stds = df[gene_cols].std(axis=0, ddof=0).replace(0, 1)  # Remplacer std de 0 par 1 pour éviter div/0
+    df[gene_cols] = (df[gene_cols] - means) / stds
+
+    print(f"  [{nom_dataset}] Sécurité : colmatage des NaN...")
+    df[gene_cols] = df[gene_cols].fillna(0)
+
+    t1 = time.time()
+    print(f"  [{nom_dataset}] ✓ Terminé en {t1 - t0:.1f} secondes.\n")
+    return df
+
+
+# =========================
+# 3. PRÉPARATION GSE
+# =========================
+print(">> ÉTAPE 1 : TRAITEMENT DES COHORTES GSE")
 df_91061 = pd.read_csv(FICHIER_RNA_91061)
-
-print("Lecture RNA GSE78220...")
-df_78220 = pd.read_csv(FICHIER_RNA_78220)
-
-print("Lecture clinique multicohorte...")
-df_clin = pd.read_csv(FICHIER_CLINIQUE)
-
-print("Lecture score cytolytique...")
-df_score = pd.read_csv(FICHIER_SCORE, sep="\t")
-df_score.columns = ["patient_id", "cytolytic_score"]
-
-print("Dimensions GSE91061 :", df_91061.shape)
-print("Dimensions GSE78220 :", df_78220.shape)
-print("Dimensions clinique :", df_clin.shape)
-
-# =========================
-# 2. NETTOYAGE DES IDS
-# =========================
-for df in [df_91061, df_78220, df_clin, df_score]:
-    df["patient_id"] = df["patient_id"].astype(str).str.strip().str.replace('"', '', regex=False)
-
-# =========================
-# 3. AJOUT DE LA COHORTE
-# =========================
+df_91061 = normalize_to_zscore(df_91061, "GSE91061")
 df_91061["study"] = "GSE91061"
+df_91061["sample_id"] = df_91061["patient_id"].astype(str).str.strip().str.replace('"', '', regex=False)
+
+df_78220 = pd.read_csv(FICHIER_RNA_78220)
+df_78220 = normalize_to_zscore(df_78220, "GSE78220")
 df_78220["study"] = "GSE78220"
+df_78220["sample_id"] = df_78220["patient_id"].astype(str).str.strip().str.replace('"', '', regex=False)
+
+print("  -> Ajout de la clinique Multicohorte...")
+df_clin = pd.read_csv(FICHIER_CLINIQUE)
+df_clin["patient_id"] = df_clin["patient_id"].astype(str).str.strip().str.replace('"', '', regex=False)
+
+df_gse = pd.concat([df_91061, df_78220], ignore_index=True)
+df_gse = pd.merge(df_gse, df_clin, on=["patient_id", "study"], how="inner")
+df_gse = df_gse.dropna(subset=["survival_event"])
+df_gse["response_binary"] = df_gse["survival_event"].astype(int)
+print(f"  ✓ Cohortes GSE prêtes : {df_gse.shape[0]} patients.\n")
 
 # =========================
-# 4. TROUVER LES GÈNES COMMUNS
+# 4. PRÉPARATION CBIOPORTAL
 # =========================
-genes_91061 = set(df_91061.columns) - {"patient_id", "study"}
-genes_78220 = set(df_78220.columns) - {"patient_id", "study"}
+print(">> ÉTAPE 2 : CHARGEMENT DES COHORTES CBIOPORTAL (Déjà en Z-Score)")
+cbio_dfs = []
+for nom, chemin in FICHIERS_CBIO.items():
+    if chemin.exists():
+        t0 = time.time()
+        df_temp = pd.read_csv(chemin, low_memory=False)
+        df_temp = df_temp.dropna(subset=["response_binary"])
+        df_temp["response_binary"] = df_temp["response_binary"].astype(int)
+        cbio_dfs.append(df_temp)
+        t1 = time.time()
+        print(f"  ✓ {nom} chargé : {df_temp.shape[0]} patients ({t1 - t0:.1f} sec)")
 
-genes_communs = sorted(list(genes_91061 & genes_78220))
-
-print("Nombre de gènes communs :", len(genes_communs))
-
-if len(genes_communs) == 0:
-    raise ValueError("Aucun gène commun trouvé. Vérifie les noms de colonnes.")
-
-# =========================
-# 5. GARDER LES MÊMES COLONNES DANS LES DEUX COHORTES
-# =========================
-colonnes_finales = ["patient_id", "study"] + genes_communs
-
-df_91061_common = df_91061[colonnes_finales].copy()
-df_78220_common = df_78220[colonnes_finales].copy()
+df_cbio = pd.concat(cbio_dfs, ignore_index=True)
+print(f"  ✓ Total cBioPortal prêt : {df_cbio.shape[0]} patients.\n")
 
 # =========================
-# 6. FUSION RNA VERTICALE
+# 5. GÈNES COMMUNS
 # =========================
-df_rna_all = pd.concat([df_91061_common, df_78220_common], ignore_index=True)
+print(">> ÉTAPE 3 : INTERSECTION DES GÈNES")
+genes_gse = set([c for c in df_gse.columns if
+                 c not in ["patient_id", "sample_id", "study", "response", "response_binary", "survival_event"]])
+genes_cbio = set([c for c in df_cbio.columns if
+                  c not in ["patient_id", "sample_id", "study", "response", "response_binary", "survival_event",
+                            "treatment", "expression_format", "dataset_role"]])
 
-print("Dimensions RNA fusionné :", df_rna_all.shape)
-
-# =========================
-# 7. AJOUT DES DONNÉES CLINIQUES
-# =========================
-df_final = pd.merge(
-    df_rna_all,
-    df_clin,
-    on=["patient_id", "study"],
-    how="inner"
-)
-
-print("Après fusion clinique :", df_final.shape)
+genes_communs = sorted(list(genes_gse & genes_cbio))
+print(f"  ✓ Nombre de gènes conservés (communs à tous) : {len(genes_communs)}\n")
 
 # =========================
-# 8. AJOUT SCORE CYTOLYTIQUE GSE91061
+# 6. MÉGA-FUSION
 # =========================
-df_final = pd.merge(
-    df_final,
-    df_score,
-    on="patient_id",
-    how="left"
-)
+print(">> ÉTAPE 4 : MÉGA-FUSION FINALE")
+colonnes_finales = ["sample_id", "study", "response_binary"] + genes_communs
 
-# =========================
-# 9. NETTOYAGE DE LA CIBLE
-# =========================
-# On enlève les lignes sans réponse claire
-df_final = df_final.dropna(subset=["survival_event"]).copy()
+print("  -> Découpage et assemblage...")
+df_gse_final = df_gse[colonnes_finales].copy()
+df_cbio_final = df_cbio[colonnes_finales].copy()
 
-# Conversion sécurité
-df_final["survival_event"] = df_final["survival_event"].astype(int)
+df_mega_fusion = pd.concat([df_gse_final, df_cbio_final], ignore_index=True)
 
-# =========================
-# 10. SAUVEGARDE VERSION COMPLÈTE
-# =========================
+print("  -> Filet de sécurité (Colmatage des NaN finaux)...")
+df_mega_fusion = df_mega_fusion.fillna(0)
 
-df_final.to_csv(FICHIER_SORTIE_COMPLET, index=False)
+print(f"  -> Sauvegarde du fichier lourd ({FICHIER_SORTIE_ML.name})...")
+df_mega_fusion.to_csv(FICHIER_SORTIE_ML, index=False)
 
-print("✅ Fusion complète terminée.")
-print("Fichier complet créé :", FICHIER_SORTIE_COMPLET)
-print("Dimensions version complète :", df_final.shape)
-
-
-# =========================
-# 11. CRÉATION VERSION ML READY
-# =========================
-# Objectif : garder uniquement les colonnes utiles pour le modèle.
-#
-# Colonnes conservées :
-# - identifiants : patient_id, study
-# - cible : survival_event
-# - réponse clinique brute : response
-# - features RNA : tous les gènes communs
-#
-# Colonnes retirées :
-# - response_binary : doublon de survival_event
-# - cytolytic_score : non disponible pour toutes les cohortes
-# - colonnes cliniques très incomplètes pour GSE91061
-
-metadata_cols_ml = [
-    "patient_id",
-    "study",
-    "response",
-    "survival_event"
-]
-
-# Les gènes sont les colonnes communes trouvées plus haut
-gene_cols_ml = genes_communs
-
-# On garde uniquement les colonnes qui existent vraiment
-metadata_cols_ml = [col for col in metadata_cols_ml if col in df_final.columns]
-gene_cols_ml = [col for col in gene_cols_ml if col in df_final.columns]
-
-df_ml_ready = df_final[metadata_cols_ml + gene_cols_ml].copy()
-
-# Sécurité : supprimer les lignes sans label
-df_ml_ready = df_ml_ready.dropna(subset=["survival_event"]).copy()
-
-# Conversion propre de la cible
-df_ml_ready["survival_event"] = df_ml_ready["survival_event"].astype(int)
-
-# Sauvegarde version ML
-df_ml_ready.to_csv(FICHIER_SORTIE_ML, index=False)
-
-print("\n✅ Version ML ready créée.")
-print("Fichier ML ready créé :", FICHIER_SORTIE_ML)
-print("Dimensions version ML ready :", df_ml_ready.shape)
-
-
-# =========================
-# 12. RÉSUMÉ FINAL
-# =========================
-
-print("\nDistribution des cohortes :")
-print(df_ml_ready["study"].value_counts())
-
-print("\nDistribution de la cible survival_event :")
-print(df_ml_ready["survival_event"].value_counts())
-
-print("\nColonnes principales :")
-print(df_ml_ready[["patient_id", "study", "response", "survival_event"]].head())
-
-print("\nNombre de gènes conservés dans ML ready :", len(gene_cols_ml))
+temps_global_fin = time.time()
+print(f"\n✅ MÉGA-FUSION TERMINÉE EN {temps_global_fin - temps_global_debut:.1f} SECONDES !")
+print(f"Dimensions finales (Patients, Colonnes) : {df_mega_fusion.shape}")
+print("\nRépartition finale des patients :")
+print(df_mega_fusion["study"].value_counts())
